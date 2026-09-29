@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b5cab">
+  <meta name="description" content="森建設工業株式会社 ふるい分け試験 現場入力・自動計算・粒度曲線・帳票出力PWA">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="styles.css">
+  <title>ふるい分け試験</title>
+</head>
+<body>
+<header class="app-header no-print">
+  <div>
+    <div class="eyebrow">森建設工業株式会社｜現場DX</div>
+    <h1>ふるい分け試験</h1>
+    <div class="subline">粒度・自動計算・粒度曲線・帳票出力</div>
+  </div>
+  <div class="status-wrap">
+    <span id="draftBadge" class="status-badge">下書き確認中</span>
+    <span id="onlineBadge" class="status-badge">接続確認中</span>
+    <span class="version">TEST v0.1.0</span>
+  </div>
+</header>
+
+<div id="updateBar" class="update-bar no-print hidden">
+  <span>最新版があります。</span>
+  <button id="updateNowBtn" type="button" class="btn btn-primary">今すぐ更新</button>
+</div>
+
+<main class="app-shell">
+  <section class="panel no-print">
+    <div class="section-head">
+      <div>
+        <h2>試験情報</h2>
+        <p class="hint">入力内容は端末内に自動保存されます。</p>
+      </div>
+      <button id="newBtn" class="btn btn-light" type="button">新規</button>
+    </div>
+    <div class="form-grid">
+      <label>工事名<input id="projectName" type="text" autocomplete="off" placeholder="例：○○工事"></label>
+      <label>試験番号<input id="testNo" type="text" autocomplete="off" placeholder="例：No.1"></label>
+      <label>位置・測点<input id="location" type="text" autocomplete="off" placeholder="例：STA.10+20"></label>
+      <label>試験採取地名<input id="samplingPlace" type="text" autocomplete="off" placeholder="採取地・産地等"></label>
+      <label>試験年月日<input id="testDate" type="date"></label>
+      <label>材料種類
+        <select id="materialType">
+          <option value="M-40">M-40</option>
+          <option value="C-40">C-40</option>
+          <option value="RC-40">RC-40</option>
+          <option value="LEVEE-B">堤体材（半透水性部材料B・参考）</option>
+          <option value="CUSTOM">自由設定</option>
+        </select>
+      </label>
+      <label>現場代理人<input id="siteManager" type="text" autocomplete="off" placeholder="氏名"></label>
+      <label>測定者<input id="operatorName" type="text" autocomplete="off" placeholder="氏名"></label>
+      <label>試料全重量［g］<input id="totalWeight" type="number" inputmode="decimal" min="0" step="0.1" placeholder="例：3249"></label>
+    </div>
+    <div id="designSettings" class="design-settings">
+      <div class="section-head compact">
+        <div>
+          <h3>設計値</h3>
+          <p id="designSourceNote" class="hint"></p>
+        </div>
+        <button id="resetDesignBtn" class="btn btn-light" type="button">プリセットに戻す</button>
+      </div>
+      <label id="customMaterialLabel" class="custom-material hidden">自由設定名
+        <input id="customMaterialName" type="text" autocomplete="off" placeholder="例：現場混合材・設計粒度A">
+      </label>
+      <div class="design-table-wrap">
+        <table class="design-table">
+          <thead><tr><th>ふるい目 mm</th><th>設計下限 %</th><th>設計上限 %</th><th>判定対象</th></tr></thead>
+          <tbody id="designRows"></tbody>
+        </table>
+      </div>
+      <div id="leveeReferenceNote" class="reference-note hidden">
+        <b>堤体材の扱い：</b>河川土工マニュアル図3.1.2の半透水性部材料Bは「適性範囲参考例」です。
+        本文では細粒分（0.075mm以下）を15%以上、一般に50%以下が望ましいとしているため、本アプリでは15～50%を参考初期値とします。図のB範囲そのものは参考資料扱いとし、自動判定用の数値へ推測変換しません。
+        最大寸法10～15cm以下はこの画面のふるい構成だけでは確認できないため、別途確認してください。工事ごとの設計図書・特記仕様書を優先します。
+      </div>
+    </div>
+  </section>
+
+  <section class="layout-two">
+    <section class="panel measurement-panel no-print">
+      <div class="section-head">
+        <div>
+          <h2>ふるい残留重量</h2>
+          <p class="hint">各ふるいの残留重量を上から順に入力します。0.075mm以下は自動計算です。</p>
+        </div>
+        <div id="overallBadge" class="result-badge pending">未判定</div>
+      </div>
+      <div class="table-scroll">
+        <div class="sieve-grid sieve-header">
+          <span>ふるい</span><span>残留重量 g</span><span>残留 %</span><span>通過 %</span><span>設計値 %</span><span>判定</span><span>許容残留 g</span>
+        </div>
+        <div id="sieveRows"></div>
+        <div id="panRow" class="sieve-grid pan-row">
+          <span>0.075未満</span><span id="panWeight">--</span><span id="panPercent">--</span><span>0.0</span><span>―</span><span>―</span><span>自動計算</span>
+        </div>
+      </div>
+      <div id="inputWarning" class="warning hidden" role="alert"></div>
+    </section>
+
+    <section class="panel graph-panel no-print">
+      <div class="section-head">
+        <div>
+          <h2>粒度曲線</h2>
+          <p class="hint">横軸：ふるい目［mm］（対数目盛）／縦軸：通過率［%］</p>
+        </div>
+        <div id="materialChip" class="legend-chip">M-40</div>
+      </div>
+      <div class="chart-legend">
+        <span><i class="line actual"></i>実測</span>
+        <span><i class="line upper"></i>設計上限</span>
+        <span><i class="line lower"></i>設計下限</span>
+      </div>
+      <div class="chart-wrap">
+        <svg id="gradationChart" viewBox="0 0 760 500" role="img" aria-label="骨材の粒度曲線"></svg>
+      </div>
+    </section>
+  </section>
+
+  <section class="panel no-print">
+    <details>
+      <summary>計算内容・判定ルール</summary>
+      <div class="formula-box">
+        <div><b>重量百分率：</b>各ふるい残留重量 ÷ 試料全重量 × 100</div>
+        <div><b>通過率：</b>100 − 累計残留重量 ÷ 試料全重量 × 100</div>
+        <div><b>0.075mm未満：</b>試料全重量 − 各ふるい残留重量合計</div>
+        <div><b>総合判定：</b>設計値が設定されたふるいがすべて範囲内なら「設計内」</div>
+        <div class="note">※ 37.5mmも実測残留重量から通過率を計算します。設計値が空欄のふるいは判定対象外です。許容残留重量の負値は0gに補正して表示します。</div>
+      </div>
+      <div id="specTable" class="spec-table"></div>
+    </details>
+  </section>
+
+  <section class="panel no-print notes-panel">
+    <label>特記事項<textarea id="notes" rows="3" placeholder="必要な場合のみ入力"></textarea></label>
+  </section>
+
+  <section class="action-bar no-print">
+    <button id="saveBtn" class="btn btn-primary" type="button">端末に保存</button>
+    <button id="saveNextBtn" class="btn btn-primary" type="button">保存して次の試験</button>
+    <button id="historyBtn" class="btn" type="button">保存データ</button>
+    <button id="exportBtn" class="btn" type="button">PC用データ出力</button>
+    <label class="btn file-btn">データ読込<input id="importFile" type="file" accept="application/json,.json" hidden></label>
+    <button id="excelBtn" class="btn" type="button">Excel出力</button>
+    <button id="csvBtn" class="btn" type="button">CSV出力</button>
+    <button id="printBtn" class="btn btn-accent" type="button">PDF・印刷</button>
+    <button id="checkUpdateBtn" class="btn" type="button">最新版を確認</button>
+  </section>
+
+  <section id="printSheet" class="print-sheet">
+    <div class="print-title">ふ る い 分 け 試 験</div>
+    <div class="print-meta-grid">
+      <div><span>工事名</span><b data-print="projectName"></b></div>
+      <div><span>試験番号</span><b data-print="testNo"></b></div>
+      <div><span>位置・測点</span><b data-print="location"></b></div>
+      <div><span>材料種類</span><b data-print="materialType"></b></div>
+      <div><span>試験採取地名</span><b data-print="samplingPlace"></b></div>
+      <div><span>試験年月日</span><b data-print="testDateJP"></b></div>
+      <div><span>現場代理人</span><b data-print="siteManager"></b></div>
+      <div><span>測定者</span><b data-print="operatorName"></b></div>
+      <div><span>試料全重量</span><b><span data-print="totalWeight"></span> g</b></div>
+      <div><span>総合判定</span><b data-print="overall"></b></div>
+    </div>
+
+    <div class="print-main">
+      <div class="print-table-wrap">
+        <table id="printTable" class="print-table">
+          <thead>
+          <tr>
+            <th>ふるい目<br>mm</th>
+            <th>残留重量<br>g</th>
+            <th>重量百分率<br>%</th>
+            <th>通過率<br>%</th>
+            <th>設計値<br>%</th>
+            <th>判定</th>
+          </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="print-chart-wrap">
+        <svg id="printGradationChart" viewBox="0 0 760 500" role="img" aria-label="印刷用粒度曲線"></svg>
+      </div>
+    </div>
+    <div class="print-notes"><span>特記事項</span><div data-print="notes"></div></div>
+    <div id="printReference" class="print-reference"></div>
+    <div class="print-footer">森建設工業株式会社　／　計算ロジック v<span data-print="calcVersion"></span></div>
+  </section>
+</main>
+
+<dialog id="historyDialog">
+  <div class="dialog-card">
+    <div class="section-head">
+      <div><h2>保存データ</h2><p class="hint">削除は一旦ゴミ箱へ移動します。</p></div>
+      <button id="historyCloseBtn" class="btn btn-light" type="button">閉じる</button>
+    </div>
+    <div class="dialog-tabs">
+      <button id="savedTabBtn" class="tab active" type="button">保存データ</button>
+      <button id="trashTabBtn" class="tab" type="button">ゴミ箱</button>
+    </div>
+    <div id="historyList" class="history-list"></div>
+  </div>
+</dialog>
+
+<div id="toast" class="toast" aria-live="polite"></div>
+
+<script src="calc-core.js"></script>
+<script src="xlsx-lite.js"></script>
+<script src="app.js" defer></script>
+</body>
+</html>

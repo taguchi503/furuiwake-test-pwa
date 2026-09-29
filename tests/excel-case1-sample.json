@@ -1,0 +1,35 @@
+{
+  "exportType": "moriken-sieve-record",
+  "appType": "moriken-sieve-test",
+  "dataVersion": 1,
+  "calcVersion": 1,
+  "appVersion": "0.1.0",
+  "exportedAt": "2026-09-25T00:00:00.000Z",
+  "record": {
+    "appType": "moriken-sieve-test",
+    "dataVersion": 1,
+    "calcVersion": 1,
+    "appVersion": "0.1.0",
+    "id": "excel-case1-test",
+    "projectName": "Excel照合用サンプル",
+    "testNo": "CASE-1",
+    "location": "照合用",
+    "samplingPlace": "",
+    "testDate": "2026-09-25",
+    "materialType": "M-40",
+    "siteManager": "",
+    "operatorName": "",
+    "totalWeight": "3249",
+    "retained": {
+      "37.5": "0",
+      "19": "641",
+      "4.75": "705",
+      "2.36": "783",
+      "0.425": "480",
+      "0.075": "425"
+    },
+    "notes": "元Excel1件目の計算照合用。0.075mm未満は215g。",
+    "createdAt": "2026-09-25T00:00:00.000Z",
+    "updatedAt": "2026-09-25T00:00:00.000Z"
+  }
+}
