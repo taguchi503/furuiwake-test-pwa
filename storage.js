@@ -1,0 +1,19 @@
+'use strict';
+/* No legacy key is changed or deleted. Atomic IDB writes, revision checks, and
+ * verified migration. Raw strings preserve every existing field and format. */
+(function(g){
+ const DB='moriken_sieve_test_v1', STORE='records', META='__meta__';
+ const KEYS=['moriken_sieve_draft_v1','moriken_sieve_saved_v1','moriken_sieve_trash_v1','moriken_sieve_migration_backup_v1'];
+ const MARK='moriken_sieve_idb_initialized_v1';
+ const empty=()=>Object.fromEntries(KEYS.map(k=>[k,null]));
+ const same=(a,b)=>KEYS.every(k=>a[k]===b[k]);
+ function legacy(){const r=empty();for(const k of KEYS)r[k]=localStorage.getItem(k);return r;}
+ function validate(r){for(const k of KEYS){if(r[k]===null)continue;if(typeof r[k]!=='string')throw Error('保存形式が不正です：'+k);const v=JSON.parse(r[k]);if(k===KEYS[0]?(!v||typeof v!=='object'||Array.isArray(v)):!Array.isArray(v))throw Error('保存形式が不正です：'+k);}return r;}
+ function open(){return new Promise((resolve,reject)=>{if(!g.indexedDB)return reject(Error('IndexedDB非対応'));let req=g.indexedDB.open(DB,1),done=false;req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains(STORE))req.result.createObjectStore(STORE);};req.onblocked=()=>{done=true;reject(Error('別の画面が保存DBを使用しています'));};req.onerror=()=>reject(req.error||Error('DB読込失敗'));req.onsuccess=()=>{if(done){req.result.close();return;}resolve(req.result);};});}
+ function transaction(db,mode,fn){return new Promise((resolve,reject)=>{let tx;try{tx=db.transaction(STORE,mode,mode==='readwrite'?{durability:'strict'}:undefined);}catch(e){try{tx=db.transaction(STORE,mode);}catch(e){reject(e);return;}}let val,error;const fail=e=>{error=e;try{tx.abort();}catch(_){}};tx.oncomplete=()=>resolve(val);tx.onabort=()=>reject(error||tx.error||Error('保存処理中断'));tx.onerror=()=>{};try{fn(tx.objectStore(STORE),v=>{val=v;},fail);}catch(e){fail(e);}});}
+ function read(db){return transaction(db,'readonly',(s,set,fail)=>{const data=empty();let meta=null,left=KEYS.length+1;for(const k of [...KEYS,META]){const q=s.get(k);q.onsuccess=()=>{if(k===META)meta=q.result??null;else data[k]=q.result??null;if(--left===0)set({data,meta});};q.onerror=()=>fail(q.error);}});}
+ function write(db,expected,changes,metaPatch={}){return transaction(db,'readwrite',(s,set,fail)=>{const q=s.get(META);q.onerror=()=>fail(q.error);q.onsuccess=()=>{try{const old=q.result??null;if((old?.rev??null)!==expected)throw Error('別の画面で保存データが更新されました。再読み込みが必要です。');const meta={...old,...metaPatch,rev:(old?.rev??0)+1};for(const [k,v] of Object.entries(changes)){if(!KEYS.includes(k))throw Error('不明な保存キー');s.put(v,k);}s.put(meta,META);set(meta);}catch(e){fail(e);}};});}
+ async function initialize(){const db=await open();try{const original=legacy();let snap=await read(db);if(!snap.meta){if(KEYS.some(k=>snap.data[k]!==null))throw Error('保存DBの管理情報がありません。既存データを保護しました。');if(localStorage.getItem(MARK))throw Error('以前の保存DBが見つかりません。旧データとバックアップを確認してください。');validate(original);try{await write(db,null,original,{legacySeen:original,migratedAt:new Date().toISOString()});}catch(e){snap=await read(db);if(!snap.meta)throw e;}snap=await read(db);if(!snap.meta||!same(snap.data,original)&&snap.meta.rev===1)throw Error('移行後の照合に失敗しました。旧データは保持されています。');}validate(snap.data);if(!snap.meta||!Number.isInteger(snap.meta.rev)||snap.meta.rev<1||!snap.meta.legacySeen)throw Error('保存DB管理情報が不正です。');let marker=true;try{localStorage.setItem(MARK,'1');}catch(e){marker=false;}return {db,...snap,legacy:original,legacyChanged:!same(original,snap.meta.legacySeen),marker};}catch(e){db.close();throw e;}}
+ async function persistence(){try{const s=g.navigator?.storage;if(!s?.persisted||!s?.persist)return 'unsupported';if(await s.persisted())return 'granted';await s.persist();return await s.persisted()?'granted':'not-granted';}catch(e){return 'unknown';}}
+ g.SieveStorage={DB,STORE,KEYS,MARK,empty,same,legacy,validate,open,read,write,initialize,persistence};
+})(globalThis);

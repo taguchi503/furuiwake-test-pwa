@@ -1,7 +1,7 @@
 'use strict';
 
 const APP_TYPE='moriken-sieve-test';
-const APP_VERSION='0.1.0';
+const APP_VERSION='0.1.2';
 const DATA_VERSION=2;
 const STORAGE_KEY='moriken_sieve_draft_v1';
 const SAVED_KEY='moriken_sieve_saved_v1';
@@ -16,6 +16,25 @@ let historyMode='saved';
 let toastTimer;
 let waitingWorker=null;
 let swRegistration=null;
+let db=null,storageMeta=null,rawCache=SieveStorage.empty(),storageReady=false,storageFault='',storageBusy=false,legacyChanged=false,markerOK=true;
+let writeQueue=Promise.resolve(),pendingWrites=0,saveSequence=0;
+const persistMessages={granted:'永続保存：許可済', 'not-granted':'永続保存：未許可（バックアップ推奨）',unsupported:'永続保存：端末非対応',unknown:'永続保存：確認できません'};
+function storageStatus(){const b=$('storageStatus');b.textContent=storageFault?'保存停止：'+storageFault:legacyChanged?'旧版側で変更あり：確認が必要':storageReady?(markerOK?'IndexedDB：利用中':'IndexedDB：利用中（復旧目印の保存不可）'):'保存DB確認中';b.classList.toggle('storage-error',!!storageFault||legacyChanged);$('legacyMergeBtn').hidden=!legacyChanged||!!storageFault;}
+function storageError(e){storageFault=e?.message||String(e);setDraftBadge('保存停止・要退避','error');storageStatus();}
+function commit(changes,metaPatch={}){
+  const task=async()=>{if(!storageReady||storageFault)throw Error(storageFault||'保存DB準備中');if(legacyChanged&&!Object.hasOwn(metaPatch,'legacySeen'))return false;const next=await SieveStorage.write(db,storageMeta.rev,changes,metaPatch);rawCache={...rawCache,...changes};storageMeta=next;return true;};
+  pendingWrites++;const job=writeQueue.then(task);writeQueue=job.catch(e=>{storageError(e);return false;}).finally(()=>{pendingWrites--;});return job.catch(()=>false);
+}
+async function exclusive(fn){if(storageBusy)return;storageBusy=true;$('appContent').inert=true;$('historyDialog').inert=true;try{await writeQueue;await fn();}catch(e){alert('操作を中止しました。元データは変更していません。\n'+(e?.message||e));}finally{$('appContent').inert=false;$('historyDialog').inert=false;storageBusy=false;}}
+function canWrite(){if(!storageReady||storageFault||legacyChanged){alert('保存を停止しています。全データ退避を行い、保存状況を確認してください。');return false;}return true;}
+function records(key){const r=readArrayKey(key);if(!r.ok)throw Error('保存一覧を読み込めません');return r.data;}
+function json(v){return JSON.stringify(v);}
+function rawChanges(draft,saved,trash,backup){const o={};if(draft!==undefined)o[STORAGE_KEY]=json(draft);if(saved!==undefined)o[SAVED_KEY]=json(saved);if(trash!==undefined)o[TRASH_KEY]=json(trash);if(backup!==undefined)o[MIGRATION_BACKUP_KEY]=json(backup);return o;}
+function compareRecord(a,b){const clean=x=>{const v=structuredCloneSafe(x);for(const k of ['appVersion','updatedAt','sourceDataVersion','calcVersion'])delete v[k];return v;};const stable=v=>Array.isArray(v)?v.map(stable):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,stable(v[k])])):v;return json(stable(clean(a)))===json(stable(clean(b)));}
+function meaningful(s){return stateHasMeaningfulData(s)||s.materialType!=='M-40'||json(s.designLimits)!==json(C.presetLimits('M-40'));}
+function preserveDraft(list){if(!meaningful(state)||list.some(r=>r.id===state.id&&compareRecord(r,state)))return list;const rec=structuredCloneSafe(state);rec.sourceId=rec.id;rec.id=newId();rec.safetyCopy='画面切替前退避';rec.updatedAt=nowIso();return [rec,...list];}
+async function switchDraft(next,saved){if(!await commit(rawChanges(next,saved)))return false;state=next;applyState();setDraftBadge('自動保存済','saved');return true;}
+
 
 function newId(){return crypto.randomUUID?crypto.randomUUID():`${Date.now()}-${Math.random().toString(16).slice(2)}`;}
 function nowIso(){return new Date().toISOString();}
@@ -251,92 +270,38 @@ function renderSpecTable(){
   $('specTable').innerHTML=html;
 }
 
-function saveDraft(){
-  try{
-    localStorage.setItem(STORAGE_KEY,JSON.stringify(state));
-    setDraftBadge('自動保存済','saved');
-    return true;
-  }catch(e){
-    setDraftBadge('自動保存失敗','error');
-    return false;
-  }
+async function saveDraft(){
+  if(!storageReady||storageFault||legacyChanged)return false;
+  const seq=++saveSequence;const snapshot=structuredCloneSafe(state);setDraftBadge('保存中');
+  const ok=await commit(rawChanges(snapshot));if(ok&&seq===saveSequence&&!storageFault)setDraftBadge('自動保存済','saved');return ok;
 }
-
-function saveCurrent(showMessage=true){
-  const result=updateAll(false);
-  const read=readArrayKey(SAVED_KEY);
-  if(!read.ok){alert('保存データ領域を正常に読み取れないため、上書きを中止しました。既存データは変更していません。PC用データ出力で現在データを退避してください。');return false;}
-  const rec=structuredCloneSafe(state);
-  rec.updatedAt=nowIso(); rec.appVersion=APP_VERSION; rec.dataVersion=DATA_VERSION; rec.calcVersion=C.CALC_VERSION;
-  const list=read.data;
-  const i=list.findIndex(x=>x.id===rec.id);
-  if(i>=0) list[i]=rec; else list.unshift(rec);
-  if(!safeWriteArray(SAVED_KEY,list,'端末保存')) return false;
-  state=rec;
-  if(!saveDraft()){
-    alert('保存履歴には保存できましたが、作業中データの保存に失敗しました。PC用データ出力も行ってください。');
-  }
-  if(showMessage) showToast(result.status==='incomplete'?'未判定の状態で端末に保存しました':'端末に保存しました');
-  return true;
+async function saveCurrent(showMessage=true){
+  if(!canWrite())return false;
+  const result=updateAll(false);const rec=structuredCloneSafe(state);rec.updatedAt=nowIso();rec.appVersion=APP_VERSION;rec.dataVersion=DATA_VERSION;rec.calcVersion=C.CALC_VERSION;
+  const list=records(SAVED_KEY);const i=list.findIndex(x=>x.id===rec.id);if(i>=0)list[i]=rec;else list.unshift(rec);
+  if(!await commit(rawChanges(rec,list)))return false;state=rec;setDraftBadge('自動保存済','saved');if(showMessage)showToast(result.status==='incomplete'?'未判定の状態で端末に保存しました':'端末に保存しました');return true;
 }
-
-function saveAndNext(){
-  const result=updateAll(false);
-  if(result.status==='error'){alert('入力エラーがあります。重量を確認してから保存してください。');return;}
-  if(result.status==='incomplete' && !confirm('未入力項目があり、総合判定は未判定です。この状態で保存して次の試験へ進みますか？')) return;
-  const prev=structuredCloneSafe(state);
-  if(!saveCurrent(false)) return;
-  state=makeNextState(prev);
-  applyState();
-  if(!saveDraft()) alert('次の試験の下書き保存に失敗しました。');
-  showToast('保存して次の試験を開始しました');
+async function saveAndNext(){
+  if(!canWrite())return;
+  const result=updateAll(false);if(result.status==='error'){alert('入力エラーがあります。重量を確認してから保存してください。');return;}
+  if(result.status==='incomplete'&&!confirm('未入力項目があります。この状態で保存して次の試験へ進みますか？'))return;
+  const rec=structuredCloneSafe(state),list=records(SAVED_KEY);const i=list.findIndex(x=>x.id===rec.id);if(i>=0)list[i]=rec;else list.unshift(rec);
+  if(await switchDraft(makeNextState(rec),list))showToast('保存して次の試験を開始しました');
 }
-
-function startNew(){
-  if(!confirm('現在の入力画面を新規状態にしますか？ 保存データ一覧は削除されません。')) return;
-  state=makeBlankState(); applyState();
-  if(!saveDraft()) alert('新規下書きの保存に失敗しました。');
-  showToast('新規試験を開始しました');
+async function startNew(){
+  if(!canWrite()||!confirm('新規試験を開始しますか？ 未保存の入力は安全退避して残します。'))return;
+  if(await switchDraft(makeBlankState(),preserveDraft(records(SAVED_KEY))))showToast('新規試験を開始しました');
 }
-
-function readArrayKey(key){
-  const raw=localStorage.getItem(key);
-  if(raw===null) return {ok:true,data:[]};
-  try{const data=JSON.parse(raw);if(!Array.isArray(data))throw new Error('array required');return {ok:true,data};}
-  catch(e){return {ok:false,data:[],error:e};}
-}
-
-function safeWriteArray(key,data,label){
-  try{localStorage.setItem(key,JSON.stringify(data));return true;}
-  catch(e){alert(`${label}に失敗しました。既存データは削除していません。PC用データ出力で退避してください。`);return false;}
-}
-
-function backupLegacyRaw(raw,sourceLabel){
-  try{
-    const read=readArrayKey(MIGRATION_BACKUP_KEY);
-    const list=read.ok?read.data:[];
-    const sourceId=raw?.id||'';
-    const version=Number(raw?.dataVersion||1);
-    const exists=list.some(x=>x.sourceId===sourceId && x.sourceDataVersion===version && x.sourceLabel===sourceLabel);
-    if(!exists){
-      list.unshift({backupId:newId(),sourceId,sourceDataVersion:version,sourceLabel,backedUpAt:nowIso(),raw:structuredCloneSafe(raw)});
-      localStorage.setItem(MIGRATION_BACKUP_KEY,JSON.stringify(list));
-    }
-    return true;
-  }catch(e){
-    alert('旧データの安全バックアップを作成できないため、自動移行を中止しました。元データは削除していません。');
-    throw e;
-  }
-}
-
+function readArrayKey(key){try{const raw=rawCache[key];const data=raw===null?[]:JSON.parse(raw);if(!Array.isArray(data))throw Error('array required');return {ok:true,data};}catch(e){return {ok:false,data:[],error:e};}}
 function showHistory(mode='saved'){
+  if(!storageReady){alert('保存DBを読み込めていません。全データ退避を行ってください。');return;}
   historyMode=mode;
   $('savedTabBtn').classList.toggle('active',mode==='saved');
   $('trashTabBtn').classList.toggle('active',mode==='trash');
   const key=mode==='saved'?SAVED_KEY:TRASH_KEY;
   const read=readArrayKey(key);
   const list=$('historyList'); list.innerHTML='';
-  if(!read.ok){list.innerHTML='<div class="warning">保存領域の読み取りに失敗しました。元データは変更していません。</div>';$('historyDialog').showModal();return;}
+  if(!read.ok){list.innerHTML='<div class="warning">保存領域の読み取りに失敗しました。元データは変更していません。</div>';if(!$('historyDialog').open)$('historyDialog').showModal();return;}
   if(!read.data.length){list.innerHTML=`<div class="hint">${mode==='saved'?'保存データ':'ゴミ箱'}はありません。</div>`;}
   for(const raw of read.data){
     let rec; try{rec=normalizeState(raw);}catch{rec=raw;}
@@ -346,17 +311,17 @@ function showHistory(mode='saved'){
     main.innerHTML=`<div class="history-title">${rec.safetyCopy?'【読込前退避】 ':''}${escapeHtml(rec.projectName||'名称未入力')} / ${escapeHtml(rec.location||rec.testNo||'位置未入力')} / ${escapeHtml(materialDisplay(rec))}</div><div class="history-sub">${escapeHtml(rec.testDate||'')}　判定 ${statusLabel(result.status)}　更新 ${formatDateTime(rec.updatedAt)}${Number(raw.dataVersion||1)<DATA_VERSION?'　旧形式':''}${rec.deletedAt?`　ゴミ箱 ${formatDateTime(rec.deletedAt)}`:''}</div>`;
     const acts=document.createElement('div'); acts.className='history-actions';
     if(mode==='saved'){
-      const open=button('開く','btn btn-light',()=>{
+      const open=button('開く','btn btn-light',()=>exclusive(async()=>{
+        if(!canWrite())return;
         const legacy=Number(raw.dataVersion||1)<DATA_VERSION;
-        state=normalizeState(raw,{copyLegacy:legacy});
-        applyState();saveDraft();$('historyDialog').close();
-        showToast(legacy?'旧形式をコピーして読み込みました（元データ保持）':'読み込みました');
-      });
-      const trash=button('ゴミ箱へ','btn btn-danger',()=>moveToTrash(raw.id));
+        const next=normalizeState(raw,{copyLegacy:legacy});
+        if(await switchDraft(next,preserveDraft(records(SAVED_KEY)))){$('historyDialog').close();showToast(legacy?'旧形式をコピーして読み込みました（元データ保持）':'読み込みました');}
+      }));
+      const trash=button('ゴミ箱へ','btn btn-danger',()=>exclusive(()=>moveToTrash(raw.id)));
       acts.append(open,trash);
     }else{
-      const restore=button('復元','btn btn-light',()=>restoreFromTrash(raw.id));
-      const purge=button('完全削除','btn btn-danger',()=>purgeTrash(raw.id,raw));
+      const restore=button('復元','btn btn-light',()=>exclusive(()=>restoreFromTrash(raw.id)));
+      const purge=button('完全削除','btn btn-danger',()=>exclusive(()=>purgeTrash(raw.id,raw)));
       acts.append(restore,purge);
     }
     item.append(main,acts); list.appendChild(item);
@@ -364,43 +329,26 @@ function showHistory(mode='saved'){
   if(!$('historyDialog').open) $('historyDialog').showModal();
 }
 
-function moveToTrash(id){
-  const s=readArrayKey(SAVED_KEY), t=readArrayKey(TRASH_KEY);
-  if(!s.ok||!t.ok){alert('保存領域の読み取りに失敗したため操作を中止しました。');return;}
-  const rec=s.data.find(x=>x.id===id); if(!rec)return;
-  if(!confirm(`「${rec.projectName||'名称未入力'} / ${rec.location||rec.testNo||'位置未入力'}」をゴミ箱へ移動しますか？\n完全削除ではなく、後から復元できます。`))return;
-  const trashRec={...rec,deletedAt:nowIso()};
-  const newTrash=[trashRec,...t.data.filter(x=>x.id!==id)];
-  if(!safeWriteArray(TRASH_KEY,newTrash,'ゴミ箱への退避'))return;
-  const newSaved=s.data.filter(x=>x.id!==id);
-  if(!safeWriteArray(SAVED_KEY,newSaved,'保存一覧の更新')){
-    alert('ゴミ箱へのコピーは完了しましたが、保存一覧から外せませんでした。データは両方に残っているため消失していません。');
-  }
-  showHistory('saved'); showToast('ゴミ箱へ移動しました');
+async function moveToTrash(id){
+  if(!canWrite())return;const s=records(SAVED_KEY),t=records(TRASH_KEY),rec=s.find(x=>x.id===id);if(!rec)return;
+  if(!confirm(`「${rec.projectName||'名称未入力'} / ${rec.location||rec.testNo||'位置未入力'}」をゴミ箱へ移動しますか？`))return;
+  let draft;let trashId=id;if(t.some(x=>x.id===id)){trashId=newId();}
+  const nextTrash=[{...rec,id:trashId,...(trashId!==id?{sourceId:id}:{}),deletedAt:nowIso()},...t];
+  if(state.id===id){draft=structuredCloneSafe(state);draft.sourceId=id;draft.id=newId();}
+  if(!await commit(rawChanges(draft,s.filter(x=>x.id!==id),nextTrash)))return;
+  if(draft){state=draft;applyState();setDraftBadge('自動保存済','saved');}showHistory('saved');showToast('ゴミ箱へ移動しました');
 }
-
-function restoreFromTrash(id){
-  const s=readArrayKey(SAVED_KEY), t=readArrayKey(TRASH_KEY);
-  if(!s.ok||!t.ok){alert('保存領域の読み取りに失敗したため操作を中止しました。');return;}
-  const rec=t.data.find(x=>x.id===id); if(!rec)return;
-  let restored={...rec}; delete restored.deletedAt;
-  if(s.data.some(x=>x.id===restored.id)){restored={...restored,id:newId(),sourceId:rec.id,updatedAt:nowIso()};}
-  if(!safeWriteArray(SAVED_KEY,[restored,...s.data],'復元'))return;
-  if(!safeWriteArray(TRASH_KEY,t.data.filter(x=>x.id!==id),'ゴミ箱の更新')){
-    alert('保存データへの復元は完了しましたが、ゴミ箱側にもコピーが残っています。データ消失はありません。');
-  }
-  showHistory('trash'); showToast('復元しました');
+async function restoreFromTrash(id){
+  if(!canWrite())return;const s=records(SAVED_KEY),t=records(TRASH_KEY),rec=t.find(x=>x.id===id);if(!rec)return;
+  let restored={...rec};delete restored.deletedAt;if(s.some(x=>x.id===id)){restored={...restored,id:newId(),sourceId:id,updatedAt:nowIso()};}
+  if(await commit(rawChanges(undefined,[restored,...s],t.filter(x=>x.id!==id)))){showHistory('trash');showToast('復元しました');}
 }
-
-function purgeTrash(id,rec){
-  const name=`${rec.projectName||'名称未入力'} / ${rec.location||rec.testNo||'位置未入力'}`;
-  if(!confirm(`完全削除の確認 1/2\n対象：${name}\nこの操作後はゴミ箱から復元できません。続けますか？`))return;
-  if(!confirm(`完全削除の確認 2/2\n対象は1件です。\n「${name}」を本当に完全削除しますか？`))return;
-  const t=readArrayKey(TRASH_KEY); if(!t.ok){alert('ゴミ箱を読み取れないため削除を中止しました。');return;}
-  if(!safeWriteArray(TRASH_KEY,t.data.filter(x=>x.id!==id),'完全削除'))return;
-  showHistory('trash'); showToast('1件を完全削除しました');
+async function purgeTrash(id,rec){
+  if(!canWrite())return;const name=`${rec.projectName||'名称未入力'} / ${rec.location||rec.testNo||'位置未入力'}`;
+  if(!confirm(`完全削除 1/2：${name}\n現行DBから削除します。旧版の退避データや外部バックアップは残ることがあります。`))return;
+  if(!confirm(`完全削除 2/2：${name}\n本当に1件を削除しますか？`))return;
+  const t=records(TRASH_KEY);if(await commit(rawChanges(undefined,undefined,t.filter(x=>x.id!==id)))){showHistory('trash');showToast('現行DBから1件を削除しました');}
 }
-
 function exportJson(){
   updateAll(false);
   const payload={
@@ -409,37 +357,59 @@ function exportJson(){
   download(`${safeName(state.projectName||'sieve')}_${safeName(state.testNo||state.location||'data')}.json`,JSON.stringify(payload,null,2),'application/json');
 }
 
-function importJson(file){
-  const reader=new FileReader();
-  reader.onload=()=>{
-    try{
-      const obj=JSON.parse(reader.result);
-      const source=(obj && obj.exportType==='moriken-sieve-record')?obj.record:obj;
-      const imported=normalizeState(source);
-      imported.id=newId();
-      imported.sourceId=source.id||'';
-      imported.createdAt=nowIso(); imported.updatedAt=nowIso(); imported.appVersion=APP_VERSION; imported.dataVersion=DATA_VERSION; imported.calcVersion=C.CALC_VERSION;
-      if(stateHasMeaningfulData(state)){
-        if(!confirm('現在の入力画面を読み込んだデータへ切り替えますか？\n現在の入力は自動的に「読込前退避」として保存してから切り替えます。')) return;
-        if(!preserveDraftBeforeImport()) return;
-      }
-      state=imported; applyState();
-      if(!saveDraft()) alert('読み込みはできましたが、下書き保存に失敗しました。');
-      showToast('データを読み込みました');
-    }catch(e){alert(`読み込みに失敗しました。\n${e.message||'ふるい分け試験アプリから出力したJSONを選んでください。'}`);}
-  };
-  reader.readAsText(file);
+async function importJson(file){
+  if(!canWrite())return;
+  try{const obj=JSON.parse(await file.text());const source=obj?.exportType==='moriken-sieve-record'?obj.record:obj;const imported=normalizeState(source);
+    imported.id=newId();imported.sourceId=source.id||'';imported.createdAt=nowIso();imported.updatedAt=nowIso();imported.appVersion=APP_VERSION;imported.dataVersion=DATA_VERSION;imported.calcVersion=C.CALC_VERSION;
+    if(meaningful(state)&&!confirm('現在の入力を安全退避して、読み込んだデータに切り替えますか？'))return;
+    if(await switchDraft(imported,preserveDraft(records(SAVED_KEY))))showToast('データを読み込みました');
+  }catch(e){alert('読み込みに失敗しました。元データは保持しています。\n'+e.message);}
 }
-
-function preserveDraftBeforeImport(){
-  const read=readArrayKey(SAVED_KEY);
-  if(!read.ok){alert('現在の入力を安全退避できないため、読込を中止しました。既存データは変更していません。');return false;}
-  const rec=structuredCloneSafe(state);
-  rec.sourceId=rec.id;rec.id=newId();rec.safetyCopy='データ読込前退避';rec.updatedAt=nowIso();rec.appVersion=APP_VERSION;rec.dataVersion=DATA_VERSION;rec.calcVersion=C.CALC_VERSION;
-  if(!safeWriteArray(SAVED_KEY,[rec,...read.data],'読込前の安全退避'))return false;
-  return true;
+function mergeList(existing,incoming){const out=structuredCloneSafe(existing);for(const rec of incoming){if(!rec||typeof rec!=='object'||Array.isArray(rec))throw Error('一覧のレコード形式が不正です。');const sameCopy=(x,y)=>{const a=structuredCloneSafe(x),b=structuredCloneSafe(y);for(const k of ['id','sourceId']){delete a[k];delete b[k];}return compareRecord(a,b);};if(out.some(x=>json(x)===json(rec)||((x.sourceId||x.id)===(rec.sourceId||rec.id)&&sameCopy(x,rec))))continue;let r=structuredCloneSafe(rec);if(!r.id||out.some(x=>x.id===r.id)){r.sourceId=r.id||'';r.id=newId();}out.push(r);}return out;}
+function mergeArchive(existing,incoming){const out=structuredCloneSafe(existing);for(const r of incoming)if(!out.some(x=>json(x)===json(r)))out.push(structuredCloneSafe(r));return out;}
+function parseRaw(raw,key){return raw[key]===null?null:JSON.parse(raw[key]);}
+async function mergeLegacy(){
+  if(storageFault||!storageReady||!legacyChanged)return;
+  if(!confirm('旧版側の変更を現行DBに追加します。既存の記録は上書きせず、同じIDで内容が異なるものは別記録として保存します。'))return;
+  const latest=SieveStorage.validate(SieveStorage.legacy()),previous=storageMeta.legacySeen;
+  const changed=(key)=>{const a=parseRaw(latest,key)||[],b=parseRaw(previous,key)||[];return a.filter(r=>!b.some(x=>json(x)===json(r)));};
+  let incoming=changed(SAVED_KEY),d=parseRaw(latest,STORAGE_KEY);if(d&&latest[STORAGE_KEY]!==previous[STORAGE_KEY])incoming=[...incoming,d];
+  const nextSaved=mergeList(records(SAVED_KEY),incoming),nextTrash=mergeList(records(TRASH_KEY),changed(TRASH_KEY)),nextBackup=mergeArchive(records(MIGRATION_BACKUP_KEY),changed(MIGRATION_BACKUP_KEY));
+  if(await commit(rawChanges(state,nextSaved,nextTrash,nextBackup),{legacySeen:latest})){legacyChanged=false;storageStatus();setDraftBadge('下書き復元','saved');showToast('旧版変更を追加しました');}
 }
+async function exportBackup(){
+  await writeQueue;let latest=null,old=null;try{if(db)latest=(await SieveStorage.read(db)).data;else{const d=await SieveStorage.open();try{latest=(await SieveStorage.read(d)).data;}finally{d.close();}}}catch(e){}
+  try{old=SieveStorage.legacy();}catch(e){}
+  const payload={exportType:'moriken-sieve-full-backup',appType:APP_TYPE,backupVersion:1,dataVersion:DATA_VERSION,appVersion:APP_VERSION,exportedAt:nowIso(),data:latest||rawCache,legacy:old,workingDraft:structuredCloneSafe(state),storageWarning:storageFault||(legacyChanged?'旧版側で変更あり':(!latest?'DB読込不可':''))};
+  download('粒度試験_全データ_'+nowIso().replace(/[:.]/g,'-')+'.json',JSON.stringify(payload,null,2),'application/json');showToast('全データの退避ファイルを出力しました');
+}
+async function restoreBackup(file){
+  const b=JSON.parse(await file.text());if(b?.exportType!=='moriken-sieve-full-backup'||b.appType!==APP_TYPE||b.backupVersion!==1||b.dataVersion>DATA_VERSION)throw Error('対応していないバックアップです。');
+  const raw=SieveStorage.validate(b.data);const hasWorking=b.workingDraft&&typeof b.workingDraft==='object';
+  let inputSaved=parseRaw(raw,SAVED_KEY)||[],inputTrash=parseRaw(raw,TRASH_KEY)||[],inputArchive=parseRaw(raw,MIGRATION_BACKUP_KEY)||[];
+  const d=parseRaw(raw,STORAGE_KEY);if(d)inputSaved=[...inputSaved,d];if(hasWorking&&meaningful(b.workingDraft))inputSaved=[...inputSaved,b.workingDraft];
+  // If current DB was unavailable, retain the raw legacy snapshot for recovery.
+  if(b.storageWarning&&b.legacy){const old=SieveStorage.validate(b.legacy);inputSaved=[...inputSaved,...(parseRaw(old,SAVED_KEY)||[])];if(parseRaw(old,STORAGE_KEY))inputSaved.push(parseRaw(old,STORAGE_KEY));inputTrash=[...inputTrash,...(parseRaw(old,TRASH_KEY)||[])];inputArchive=[...inputArchive,...(parseRaw(old,MIGRATION_BACKUP_KEY)||[])];}
+  // Recovery only when the DB is provably empty. Never overwrite an unreadable DB.
+  if(!storageReady){
+    const recovery=await SieveStorage.open();try{
+      const snap=await SieveStorage.read(recovery);if(snap.meta||SieveStorage.KEYS.some(k=>snap.data[k]!==null))throw Error('既存DBが空ではありません。上書き復元を中止しました。');
+      let old=SieveStorage.empty();try{old=SieveStorage.legacy();}catch(e){throw Error('旧保存領域が読み込めないため復元を中止しました。');}
+      if(!confirm('保存DBが空のためバックアップから復旧します。旧版データは消去しません。続けますか？'))return;
+      let legacySaved=[],legacyTrash=[],legacyArchive=[];try{SieveStorage.validate(old);legacySaved=parseRaw(old,SAVED_KEY)||[];if(parseRaw(old,STORAGE_KEY))legacySaved.push(parseRaw(old,STORAGE_KEY));legacyTrash=parseRaw(old,TRASH_KEY)||[];legacyArchive=parseRaw(old,MIGRATION_BACKUP_KEY)||[];}catch(e){legacyArchive.push({backupId:newId(),sourceLabel:'復旧時の旧保存領域（原文）',raw:old,backedUpAt:nowIso()});}
+      const next=normalizeState(hasWorking&&meaningful(b.workingDraft)?b.workingDraft:(d||makeBlankState()));
+      const changes=rawChanges(next,mergeList(legacySaved,inputSaved),mergeList(legacyTrash,inputTrash),mergeArchive(legacyArchive,inputArchive));
+      await SieveStorage.write(recovery,null,changes,{legacySeen:old,migratedAt:nowIso()});const verified=await SieveStorage.read(recovery);if(!verified.meta||!SieveStorage.same(changes,verified.data))throw Error('復旧後の照合ができません。元バックアップは保持してください。');
+      try{localStorage.setItem(SieveStorage.MARK,'1');}catch(e){}alert('復旧データの保存・照合が完了しました。画面を再読み込みします。');location.reload();return;
+    }finally{recovery.close();}
+  }
+  if(!confirm('バックアップの内容を追加復元します。現在のデータを上書きせず、下書きは保存一覧に追加します。'))return;
+  if(!canWrite())return;
+  const saved=mergeList(records(SAVED_KEY),inputSaved),trash=mergeList(records(TRASH_KEY),inputTrash),archive=mergeArchive(records(MIGRATION_BACKUP_KEY),inputArchive);
+  const draft=rawCache[STORAGE_KEY]===null&&!meaningful(state)&&d?normalizeState(d):undefined;
+  if(await commit(rawChanges(draft,saved,trash,archive))){if(draft){state=draft;applyState();setDraftBadge('下書き復元','saved');}showToast('追加復元しました');if($('historyDialog').open)showHistory(historyMode);}
 
+}
 function exportExcel(){
   const result=updateAll(false);
   if(!globalThis.XlsxLite || typeof globalThis.XlsxLite.writeWorkbook!=='function'){
@@ -514,58 +484,32 @@ function exportCsv(){
   download(`${safeName(state.projectName||'sieve')}_${safeName(state.testNo||state.location||'data')}.csv`,csv,'text/csv;charset=utf-8');
 }
 
-function syncPrintView(result){
-  const values={...state,materialType:materialDisplay(),testDateJP:formatDateJP(state.testDate),overall:statusLabel(result.status),calcVersion:C.CALC_VERSION};
-  document.querySelectorAll('[data-print]').forEach(el=>{const v=values[el.dataset.print];el.textContent=v??'';});
-  const tbody=$('printTable').querySelector('tbody');tbody.innerHTML='';
-  for(const r of result.rows){
-    const tr=document.createElement('tr');
-    tr.innerHTML=`<td>${formatSieve(r.sieve)}</td><td>${r.retained===null?'':fmtGram(r.retained)}</td><td>${r.retainedPct===null?'':r.retainedPct.toFixed(1)}</td><td>${r.passingPct===null?'':r.passingPct.toFixed(1)}</td><td>${r.specMin===null?'―':`${r.specMin}～${r.specMax}`}</td><td>${r.judgement==='pass'?'○':r.judgement==='fail'?'×':'―'}</td>`;
-    tbody.appendChild(tr);
-  }
-  const pan=document.createElement('tr');pan.innerHTML=`<td>0.075未満</td><td>${result.pan===null?'':fmtGram(result.pan)}</td><td>${result.panPercent===null?'':result.panPercent.toFixed(1)}</td><td>0.0</td><td>―</td><td>―</td>`;tbody.appendChild(pan);
-  const ref=$('printReference');
-  if(ref){
-    ref.textContent=state.materialType==='LEVEE-B'?'参考：河川土工マニュアル 図3.1.2（堤体材料の適性範囲参考例）。細粒分0.075mm以下は15%以上、一般に50%以下が望ましい。最大寸法10～15cm以下は別途確認。工事の設計図書を優先。':'';
-  }
-  drawGradationChart($('printGradationChart'),result,state.materialType,state.designLimits,true);
+function syncPrintView(result){ SievePrint.populate($('printSheet'),state,result); }
+function drawGradationChart(...args){ return SievePrint.drawGradationChart(...args); }
+
+function isIOSDevice(){
+  return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform==='MacIntel' && navigator.maxTouchPoints>1);
 }
-
-function drawGradationChart(svg,result,materialType,designLimits,printMode){
-  const W=760,H=500,L=75,R=24,T=36,B=70,plotW=W-L-R,plotH=H-T-B;
-  const xmin=Math.log10(0.075),xmax=Math.log10(53);
-  const xOf=(x)=>L+(Math.log10(x)-xmin)/(xmax-xmin)*plotW;
-  const yOf=(y)=>T+(100-y)/100*plotH;
-  const xTicks=[0.075,0.425,2.36,4.75,19,37.5,53];
-  const ink=printMode?'#000':'#18324a',grid=printMode?'#c6c6c6':'#dce5ed';
-  let out=`<rect x="0" y="0" width="${W}" height="${H}" fill="white"/>`;
-  for(let y=0;y<=100;y+=10){const py=yOf(y);out+=`<line x1="${L}" y1="${py}" x2="${L+plotW}" y2="${py}" stroke="${grid}" stroke-width="${y%20===0?1.1:.7}"/>`;out+=`<text x="${L-10}" y="${py+4}" text-anchor="end" font-size="12" fill="${ink}">${y}</text>`;}
-  for(const x of xTicks){const px=xOf(x);out+=`<line x1="${px}" y1="${T}" x2="${px}" y2="${T+plotH}" stroke="${grid}" stroke-width="1"/>`;out+=`<text x="${px}" y="${T+plotH+23}" text-anchor="middle" font-size="12" fill="${ink}">${formatSieve(x)}</text>`;}
-  out+=`<rect x="${L}" y="${T}" width="${plotW}" height="${plotH}" fill="none" stroke="${ink}" stroke-width="1.4"/>`;
-  out+=`<text x="${L+plotW/2}" y="${H-14}" text-anchor="middle" font-size="13" font-weight="700" fill="${ink}">ふるい目 [mm]（対数目盛）</text>`;
-  out+=`<text transform="translate(18 ${T+plotH/2}) rotate(-90)" text-anchor="middle" font-size="13" font-weight="700" fill="${ink}">通過率 [%]</text>`;
-
-  const lower=C.specPoints(materialType,'min',designLimits).sort((a,b)=>a.sieve-b.sieve);
-  const upper=C.specPoints(materialType,'max',designLimits).sort((a,b)=>a.sieve-b.sieve);
-  out+=pathOrPoint(lower.map(p=>({x:p.sieve,y:p.value})),xOf,yOf,printMode?'#555':'#c86b16',2,printMode?'5 4':'7 5');
-  out+=pathOrPoint(upper.map(p=>({x:p.sieve,y:p.value})),xOf,yOf,printMode?'#000':'#b42318',2,printMode?'2 3':'4 4');
-
-  const actual=result.curve.filter(p=>Number.isFinite(p.passingPct)).map(p=>({x:p.sieve,y:p.passingPct})).sort((a,b)=>a.x-b.x);
-  if(actual.length>1) out+=pathFor(actual,xOf,yOf,printMode?'#000':'#0b5cab',3,'');
-  actual.forEach(p=>{out+=`<circle cx="${xOf(p.x)}" cy="${yOf(Math.max(0,Math.min(100,p.y)))}" r="4.4" fill="${printMode?'#000':'#0a7f82'}" stroke="white" stroke-width="1.5"/>`;});
-  if(actual.length<=1) out+=`<text x="${L+plotW/2}" y="${T+plotH/2}" text-anchor="middle" font-size="16" fill="#7a8a98">残留重量を入力すると粒度曲線を表示します</text>`;
-  svg.innerHTML=out;
+function encodePrintTransfer(data){
+  const bytes=new TextEncoder().encode(JSON.stringify(data)); let binary='';
+  for(let i=0;i<bytes.length;i+=0x4000) binary+=String.fromCharCode(...bytes.subarray(i,i+0x4000));
+  return btoa(binary).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 }
-
-function pathFor(points,xOf,yOf,color,width,dash){
-  if(points.length<2)return'';
-  const d=points.map((p,i)=>`${i?'L':'M'} ${xOf(p.x)} ${yOf(Math.max(0,Math.min(100,p.y)))}`).join(' ');
-  return `<path d="${d}" fill="none" stroke="${color}" stroke-width="${width}" ${dash?`stroke-dasharray="${dash}"`:''} stroke-linejoin="round" stroke-linecap="round"/>`;
+async function openPrintTransfer(mode){
+  updateAll(false);
+  // Only a read-only snapshot is transferred. Existing storage is untouched.
+  const record={};
+  for(const k of ['appType','dataVersion','calcVersion','appVersion','projectName','testNo','location','samplingPlace','testDate','materialType','customMaterialName','designLimits','siteManager','operatorName','totalWeight','retained','notes']) record[k]=state[k];
+  const url=new URL('./print.html',location.href);
+  url.hash='ios-print='+encodePrintTransfer({transferVersion:1,appType:APP_TYPE,mode,record});
+  if(url.href.length>60000){alert('印刷データが長すぎます。特記事項等を確認してください。入力データは変更していません。');return;}
+  // Preserve the working draft before navigating; never discard an unsaved record.
+  if(!await saveDraft()){alert('下書きの保存に失敗したため画面移動を中止しました。PC用データ出力で退避してください。');return;}
+  location.href=url.href;
 }
-function pathOrPoint(points,xOf,yOf,color,width,dash){
-  if(points.length>=2) return pathFor(points,xOf,yOf,color,width,dash);
-  if(points.length===1){const p=points[0];return `<circle cx="${xOf(p.x)}" cy="${yOf(Math.max(0,Math.min(100,p.y)))}" r="4" fill="white" stroke="${color}" stroke-width="${width}"/>`;}
-  return '';
+async function printCurrentRecord(){
+  if(isIOSDevice()){await openPrintTransfer('print');return;}
+  updateAll(false);window.print();
 }
 
 function stateHasMeaningfulData(s){
@@ -585,7 +529,7 @@ function registerServiceWorker(){
       });
     });
   }).catch(()=>{});
-  navigator.serviceWorker.addEventListener('controllerchange',()=>location.reload());
+  navigator.serviceWorker.addEventListener('controllerchange',async()=>{await writeQueue;if(!storageFault&&!legacyChanged)location.reload();else alert('更新前の保存を確認できません。全データ退避後に再読み込みしてください。');});
 }
 
 function showUpdate(worker){
@@ -593,9 +537,11 @@ function showUpdate(worker){
   $('updateBar').classList.remove('hidden');
   showToast('新しい更新が見つかりました');
 }
-function doUpdate(){
+async function doUpdate(){
+  if(!canWrite())return;
+  if(!await saveDraft()){alert('更新前の保存に失敗しました。更新を中止します。');return;}
   if(waitingWorker) waitingWorker.postMessage({type:'SKIP_WAITING'});
-  else checkForUpdate();
+  else await checkForUpdate();
 }
 async function checkForUpdate(){
   const btn=$('checkUpdateBtn');
@@ -632,9 +578,9 @@ function bind(){
   $('materialType').addEventListener('change',onMaterialChange);
   $('customMaterialName').addEventListener('input',()=>{state.customMaterialName=$('customMaterialName').value;updateAll();});
   $('resetDesignBtn').addEventListener('click',resetDesignValues);
-  $('newBtn').addEventListener('click',startNew);
-  $('saveBtn').addEventListener('click',()=>saveCurrent(true));
-  $('saveNextBtn').addEventListener('click',saveAndNext);
+  $('newBtn').addEventListener('click',()=>exclusive(startNew));
+  $('saveBtn').addEventListener('click',()=>exclusive(()=>saveCurrent(true)));
+  $('saveNextBtn').addEventListener('click',()=>exclusive(saveAndNext));
   $('historyBtn').addEventListener('click',()=>showHistory('saved'));
   $('savedTabBtn').addEventListener('click',()=>showHistory('saved'));
   $('trashTabBtn').addEventListener('click',()=>showHistory('trash'));
@@ -642,29 +588,30 @@ function bind(){
   $('exportBtn').addEventListener('click',exportJson);
   $('excelBtn').addEventListener('click',exportExcel);
   $('csvBtn').addEventListener('click',exportCsv);
-  $('printBtn').addEventListener('click',()=>{updateAll(false);window.print();});
-  $('importFile').addEventListener('change',e=>{const f=e.target.files?.[0];if(f)importJson(f);e.target.value='';});
-  $('updateNowBtn').addEventListener('click',doUpdate);
+  $('printBtn').addEventListener('click',()=>isIOSDevice()?exclusive(printCurrentRecord):printCurrentRecord());
+  $('pdfBtn').addEventListener('click',()=>exclusive(()=>openPrintTransfer('pdf')));
+  $('importFile').addEventListener('change',e=>{const f=e.target.files?.[0];if(f)exclusive(()=>importJson(f));e.target.value='';});
+  $('updateNowBtn').addEventListener('click',()=>exclusive(doUpdate));
+  $('backupBtn').addEventListener('click',()=>exclusive(exportBackup));
+  $('restoreAllFile').addEventListener('change',e=>{const f=e.target.files?.[0];e.target.value='';if(f)exclusive(()=>restoreBackup(f));});
+  $('persistBtn').addEventListener('click',()=>refreshPersistence());
+  $('legacyMergeBtn').addEventListener('click',()=>exclusive(mergeLegacy));
   $('checkUpdateBtn').addEventListener('click',checkForUpdate);
   addEventListener('online',updateOnline);addEventListener('offline',updateOnline);
+  addEventListener('storage',e=>{if((e.key===null||SieveStorage.KEYS.includes(e.key))&&storageReady&&!storageFault){try{legacyChanged=!SieveStorage.same(SieveStorage.legacy(),storageMeta.legacySeen);if(legacyChanged)setDraftBadge('旧版変更あり','error');storageStatus();}catch(e){storageError(e);}}});
+  addEventListener('beforeunload',e=>{if(pendingWrites||storageFault&&meaningful(state)||legacyChanged&&meaningful(state)){e.preventDefault();e.returnValue='';}});
 }
 
-function init(){
-  bind(); updateOnline(); registerServiceWorker();
-  const raw=localStorage.getItem(STORAGE_KEY);
-  if(raw){
-    try{
-      const parsed=JSON.parse(raw);
-      const incomingVersion=Number(parsed.dataVersion||1);
-      if(incomingVersion<DATA_VERSION) backupLegacyRaw(parsed,'下書き');
-      state=normalizeState(parsed);
-      setDraftBadge(incomingVersion<DATA_VERSION?'旧下書きを安全移行':'下書き復元','saved');
-    }
-    catch(e){state=makeBlankState();setDraftBadge('下書き読込失敗','error');setTimeout(()=>alert('前回の下書きを読み取れませんでした。元の保存領域は削除していません。'),100);}
-  }else setDraftBadge('自動保存待機');
-  applyState();
+async function refreshPersistence(){const value=await SieveStorage.persistence();$('persistStatus').textContent=persistMessages[value];$('persistStatus').classList.toggle('storage-error',value!=='granted');return value;}
+async function init(){
+  $('appContent').inert=true;bind();updateOnline();
+  try{const x=await SieveStorage.initialize();db=x.db;rawCache=x.data;storageMeta=x.meta;legacyChanged=x.legacyChanged;markerOK=x.marker;storageReady=true;db.onversionchange=()=>{db.close();storageError(Error('保存DBが別の画面で更新されました。'));};
+    if(rawCache[STORAGE_KEY]!==null){state=normalizeState(JSON.parse(rawCache[STORAGE_KEY]));setDraftBadge('下書き復元','saved');}else setDraftBadge('自動保存待機');
+    if(legacyChanged)setDraftBadge('旧版変更あり','error');
+  }catch(e){storageError(e);if(!storageReady)try{const l=SieveStorage.legacy();rawCache=l;if(l[STORAGE_KEY]!==null)state=normalizeState(JSON.parse(l[STORAGE_KEY]));}catch(_){} }
+  try{applyState();}catch(e){storageError(e);}
+  storageStatus();$('appContent').inert=false;refreshPersistence();registerServiceWorker();
 }
-
 function keyOf(s){return String(s).replace('.','_');}
 function fmt1(v){return Number(v).toFixed(1);}
 function fmtPct(v){return v===null||!Number.isFinite(v)?'--':v.toFixed(1);}

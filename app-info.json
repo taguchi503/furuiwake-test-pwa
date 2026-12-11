@@ -1,0 +1,9 @@
+{
+  "appId": "gradation",
+  "name": "粒度試験",
+  "version": "0.1.2",
+  "updatedAt": "2026/12/11",
+  "description": "ふるい分け結果・粒度曲線・規格判定・帳票出力",
+  "note": "IndexedDB・永続保存・一括バックアップ",
+  "releaseNotes": "旧localStorageを保持してIndexedDBへ非破壊移行。永続保存状態表示、全データバックアップ・追加復元、同時編集時の上書き防止。印刷・粒度計算は維持。"
+}

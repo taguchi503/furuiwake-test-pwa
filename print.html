@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><title>ふるい分け試験 PDF・印刷</title><link rel="stylesheet" href="styles.css"><style>
+.print-controls{max-width:540px;margin:20px auto;padding:20px;border:1px solid #d6e0ea;border-radius:16px;background:white;color:#18324a}.print-controls h1{font-size:22px;margin:0 0 10px}.print-controls p{font-size:14px;line-height:1.65}.print-controls button{display:block;width:100%;margin:9px 0;min-height:48px;font-size:16px}.print-controls .error{color:#b42318;font-weight:bold}.print-controls small{display:block;line-height:1.6;color:#506579}.print-controls a{color:#0b5cab} @media(max-width:560px){.print-controls{margin:12px}} @media print{.print-controls{display:none!important}}
+</style></head><body><div class="print-controls no-print"><h1>ふるい分け試験 PDF・印刷</h1><p id="printMessage" role="status">帳票を準備しています。</p><button class="btn btn-primary" id="pdfShareBtn" disabled>PDFを準備しています…</button><button class="btn" id="pdfOpenBtn" disabled>PDFを開く</button><button class="btn" id="pdfSaveBtn" disabled>PDFを保存</button><button class="btn" id="standardPrintBtn" disabled>標準印刷を試す</button><button class="btn" id="backBtn">アプリへ戻る</button><small>iPhone／iPadでは「PDFを共有・印刷」から共有画面の「プリント」を選びます。PDFを保存する場合は共有画面の「ファイルに保存」も利用できます。共有非対応の場合はPDF表示または保存をお試しください。</small></div><main class="app-shell">
+  <section id="printSheet" class="print-sheet">
+    <div class="print-title">ふ る い 分 け 試 験</div>
+    <div class="print-meta-grid">
+      <div><span>工事名</span><b data-print="projectName"></b></div>
+      <div><span>試験番号</span><b data-print="testNo"></b></div>
+      <div><span>位置・測点</span><b data-print="location"></b></div>
+      <div><span>材料種類</span><b data-print="materialType"></b></div>
+      <div><span>試験採取地名</span><b data-print="samplingPlace"></b></div>
+      <div><span>試験年月日</span><b data-print="testDateJP"></b></div>
+      <div><span>現場代理人</span><b data-print="siteManager"></b></div>
+      <div><span>測定者</span><b data-print="operatorName"></b></div>
+      <div><span>試料全重量</span><b><span data-print="totalWeight"></span> g</b></div>
+      <div><span>総合判定</span><b data-print="overall"></b></div>
+    </div>
+
+    <div class="print-main">
+      <div class="print-table-wrap">
+        <table id="printTable" class="print-table">
+          <thead>
+          <tr>
+            <th>ふるい目<br>mm</th>
+            <th>残留重量<br>g</th>
+            <th>重量百分率<br>%</th>
+            <th>通過率<br>%</th>
+            <th>設計値<br>%</th>
+            <th>判定</th>
+          </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="print-chart-wrap">
+        <svg id="printGradationChart" viewBox="0 0 760 500" role="img" aria-label="印刷用粒度曲線"></svg>
+      </div>
+    </div>
+    <div class="print-notes"><span>特記事項</span><div data-print="notes"></div></div>
+    <div id="printReference" class="print-reference"></div>
+    <div class="print-footer">森建設工業株式会社　／　計算ロジック v<span data-print="calcVersion"></span></div>
+  </section>
+</main><script src="calc-core.js"></script><script src="print-common.js"></script><script src="print-transfer.js"></script></body></html>
